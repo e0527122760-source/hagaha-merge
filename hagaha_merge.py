@@ -369,6 +369,8 @@ def spelling_only(a, b):
         return False
     if l.endswith('ות') and not s.endswith('ות'):
         return False
+    if l.endswith('יה') and not s.endswith('יה'):
+        return False
     i = 0
     for ch in l:
         if i < len(s) and ch == s[i]:
@@ -395,6 +397,9 @@ def fits(ed, pr):
     pw = [w for w in pr.split() if letters(w)]
     if not ew or not pw: return False
     if ew == [letters(w) for w in pw]: return True
+    ewr = [w for w in ed.split() if letters(w)]
+    if len(ewr) == 1 == len(pw) and ewr[0].rstrip().endswith(("'", '\u05f3')) and not QUOTE.search(pw[0]) \
+            and len(letters(pw[0])) >= 2 and ew[0].startswith(letters(pw[0])): return True   # וגו' / וג (its ' outside the change)
     if len(ew) == len(pw) and all(spelling_only(a, b) or a == letters(b) for a, b in zip(ew, pw)): return True
     def side(short, long_):
         # short has abbreviations; long_ is plain words
@@ -412,8 +417,7 @@ def fits(ed, pr):
                 if i >= len(lw) or not lw[i].startswith(L): return False
                 i += 1
             else:
-                if i >= len(lw) or not (lw[i] == L or spelling_only(lw[i], L)
-                                        or (len(L) >= 2 and lw[i].startswith(L) and len(sw) == 1)): return False
+                if i >= len(lw) or not (lw[i] == L or spelling_only(lw[i], L)): return False
                 i += 1
         return i == len(lw)
     return side(pr, ed) or side(ed, pr)
@@ -801,6 +805,29 @@ def merge_tracked(files, infos, mroot, m, atoms, anch, pcom, ctext, out_path, au
     PROT = set()
     for mm in re.finditer(r'<[^<>]*>(?:\([^()]*\))?|\{[^{}]*\}', V):
         PROT.update(range(mm.start(), mm.end()))
+    def editor_swap(vl, vr, oc):
+        """the editor's tracked word near [vl, vr) that replaced the proofreader's old word oc
+        (found by what the editor deleted next to it), or None"""
+        w0 = max(0, vl - 30); best = None; bs = 0
+        for mm in re.finditer(r"[\u05d0-\u05ea][\u05d0-\u05ea'\"\u05f3\u05f4]*", V[w0:vr + 30]):
+            t = (w0 + mm.start(), w0 + mm.end())
+            if set(range(*t)) & PROT or set(range(*t)) & used or PM in V[t[0]:t[1]]: continue
+            if not all(m.ok_v(v) for v in range(*t)) or all(m.plain_v(v) for v in range(*t)): continue
+            own = {m.Vsrc[v][0] for v in range(*t) if m.Vsrc[v] is not None}
+            rd = 0
+            for step in (-1, 1):
+                ri = min(own) if step < 0 else max(own); k = ri + step; acc = ''
+                while 0 <= k < len(m.runs) and abs(k - ri) <= 4:
+                    if m.runs[k]['mode'] == 'D':
+                        acc = (''.join(m.runs[k]['chars']) + acc) if step < 0 else (acc + ''.join(m.runs[k]['chars']))
+                        rd = max(rd, SequenceMatcher(None, letters(acc), letters(oc)).ratio() - 0.05 * abs(k - ri))
+                    elif k not in own and letters(strip_codes(''.join(m.runs[k]['chars']))): break
+                    k += step
+            if rd < 0.75: continue
+            sc = rd + 0.5 * SequenceMatcher(None, letters(V[t[0]:t[1]]), letters(oc)).ratio() - 0.004 * max(0, vl - t[1], t[0] - vr)
+            if sc > bs: best, bs = t, sc
+        return best
+
     for u in subs:
         oc, nc = u['old'].strip(), u['new'].strip()
         if oc and not letters(strip_codes(oc)):
@@ -840,6 +867,20 @@ def merge_tracked(files, infos, mroot, m, atoms, anch, pcom, ctext, out_path, au
                     E.add_before(gt[0][0], ('text', nc))
                     done(u, kind, 'שולב', ' '.join(V[x:y] for x, y in gt), nc, ctx_v(gt[0][0]), 'המילה שהעורך הוסיף כאן הוחלפה בנוסח ההגהה'); continue
             approx = False
+            if not ok and nwords <= 3 and not force and next_m is not None and next_m == (nx[0] if nx else None) \
+                    and (prev_m is None or prev_m != (ws[-1] if ws else None)):
+                # a short addition whose word before was changed: before the next word, unless it is already there
+                w2 = tb[al.p2b[next_m]][0]
+                aw = ' ' + ' '.join(letters(w) for w in strip_codes(V[max(0, w2 - 30):w2 + 30]).split()) + ' '
+                if m.ok_v(w2) and w2 not in used and (' ' + ' '.join(letters(w) for w in nc.split()) + ' ') not in aw:
+                    E.add_before(w2, ('text', nc + ' ')); used.add(w2)
+                    done(u, kind, 'שולב', '', nc, ctx_v(w2), 'מיקום משוער – לבדוק שההוספה במקום הנכון'); continue
+            if not ok and nwords <= 3 and not force and prev_m is not None and prev_m == (ws[-1] if ws else None):
+                v_ = tb[al.p2b[prev_m]][0] + len(tb[al.p2b[prev_m]][1])
+                aw = ' ' + ' '.join(letters(w) for w in strip_codes(V[max(0, v_ - 30):v_ + 30]).split()) + ' '
+                if (' ' + ' '.join(letters(w) for w in nc.split()) + ' ') in aw:
+                    skip(u, kind, 'כבר כתוב בסמוך בקובץ הערוך'); continue
+                ok = approx = True
             if not ok and (nwords >= 8 or force) and prev_m is not None and prev_m in ws[-6:]:
                 ok = approx = True            # a long addition: after the nearest matching word, to be checked
             if not ok and next_m is not None and next_m == (nx[0] if nx else None) and (ws == [] or prev_m is None):
@@ -891,6 +932,15 @@ def merge_tracked(files, infos, mroot, m, atoms, anch, pcom, ctext, out_path, au
                     E.dele.update(range(vl, vr)); used.update(range(vl, vr))
                     E.add_before(vl, ('text', nc))
                     done(u, kind, 'שולב', seg, nc, ctx_v(vl), 'בקובץ הערוך היה נוסח אחר בלי מעקב – הוחלף בנוסח ההגהה'); continue
+            if not force and nc and len(oc.split()) == 1 and len(nc.split()) == 1 and not NAMES.search(oc + ' ' + nc):
+                # the editor replaced this very word in tracking (וגומר -> וכו') and the proofreader wrote another
+                # (וג'): unless the editor's word fits the proofreader's, the proofreader's goes in – codes stay
+                rng = now_range(os_, oe_)
+                t = editor_swap(*rng, oc) if rng is not None else None
+                if t is not None and not fits(V[t[0]:t[1]], nc) and not letters(V[t[0]:t[1]]).startswith(letters(nc)):
+                    E.dele.update(range(*t)); used.update(range(*t))
+                    E.add_before(t[0], ('text', nc))
+                    done(u, kind, 'שולב', V[t[0]:t[1]], nc, ctx_v(t[0]), 'נוסח העורך לא מתאים למילה של המגיה – הועדף נוסח המגיה'); continue
             if force:
                 rng = now_range(os_, oe_)
                 if rng is not None and not (set(range(*rng)) & used):
@@ -938,6 +988,7 @@ def merge_tracked(files, infos, mroot, m, atoms, anch, pcom, ctext, out_path, au
                             r_ = SequenceMatcher(None, letters(V[t[0]:t[1]]), letters(oc)).ratio()
                             rd = del_score(t)
                             dist = max(0, vl - t[1], t[0] - vr)
+                            if vl <= t[0] < max(vr, vl + 1) and r_ >= 0.65: return 3 + r_     # the word itself is right here
                             if rd >= 0.6: return 0.6 + rd + 0.5 * r_ - 0.004 * dist
                             return r_ + (0.3 if vl <= t[0] < max(vr, vl + 1) else 0) - 0.004 * dist
                         best_ = max(near_, key=sc_, default=None)
