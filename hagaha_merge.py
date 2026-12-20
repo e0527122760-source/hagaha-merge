@@ -378,6 +378,46 @@ def spelling_only(a, b):
     return i == len(s)
 
 
+
+def _acr(a, ws):
+    """can the abbreviation letters a be read as the start letters of the words ws (each word giving one or more)"""
+    if not ws: return not a
+    w = ws[0]
+    for k in range(min(len(w), len(a)), 0, -1):
+        if w[:k] == a[:k] and _acr(a[k:], ws[1:]): return True
+    return False
+
+
+def fits(ed, pr):
+    """does the editor's wording ed fit the proofreader's wording pr: the same, a spelling variant,
+    or an expansion / abbreviation of it that reads the same word"""
+    ew = [letters(w) for w in ed.split() if letters(w)]
+    pw = [w for w in pr.split() if letters(w)]
+    if not ew or not pw: return False
+    if ew == [letters(w) for w in pw]: return True
+    if len(ew) == len(pw) and all(spelling_only(a, b) or a == letters(b) for a, b in zip(ew, pw)): return True
+    def side(short, long_):
+        # short has abbreviations; long_ is plain words
+        sw = short.split(); lw = [letters(w) for w in long_.split() if letters(w)]
+        i = 0
+        for w in sw:
+            L = letters(w)
+            if not L: continue
+            if '"' in w or '\u05f4' in w:                       # acronym: one or more words
+                ok = False
+                for n in range(len(lw) - i, 0, -1):
+                    if _acr(L, lw[i:i + n]): i += n; ok = True; break
+                if not ok: return False
+            elif w.rstrip().endswith(("'", '\u05f3')):         # cut word: וג' = וגו', וגומר
+                if i >= len(lw) or not lw[i].startswith(L): return False
+                i += 1
+            else:
+                if i >= len(lw) or not (lw[i] == L or spelling_only(lw[i], L)
+                                        or (len(L) >= 2 and lw[i].startswith(L) and len(sw) == 1)): return False
+                i += 1
+        return i == len(lw)
+    return side(pr, ed) or side(ed, pr)
+
 def read_proof_atoms(root):
     """The proofread file as a stream of characters with their tracked-change history:
     (char, inserted_by, deleted_by) – an empty string where there is none. Text that one author inserted
@@ -835,6 +875,28 @@ def merge_tracked(files, infos, mroot, m, atoms, anch, pcom, ctext, out_path, au
                             if dels: E.add_before(anchor, ('text', nc))
                             else: E.add_after(anchor, ('text', ' ' + nc))
                         done(u, kind, 'שולב', V[vl:vr], nc or '(נמחק)', ctx_v(vl), 'הנוסח של העורך הוחלף בנוסח ההגהה'); continue
+            rng = now_range(os_, oe_) if not force else None
+            if rng is not None and nc and not (set(range(*rng)) & used):
+                vl, vr = rng
+                while vl < vr and not (V[vl].isalpha() or V[vl] in '\'"'): vl += 1
+                while vr > vl and not V[vr - 1].isalpha() and V[vr - 1] not in '\'"': vr -= 1
+                while vr > vl and V[vr - 1] in '\'"' and vr - 1 > vl and not V[vr - 2].isalpha(): vr -= 1
+                seg = V[vl:vr]
+                if vl < vr and not all(m.plain_v(v) for v in range(vl, vr)):
+                    if fits(seg, nc):
+                        skip(u, 'נוסח העורך מתאים', 'נוסח העורך (פתיחת ר"ת / כתיב) מתאים למילה של המגיה – נשאר כמו אצל העורך', seg); continue
+                    nseg, nn = len([w for w in seg.split() if letters(w)]), len(nc.split())
+                    lo_ = letters(strip_codes(seg)); lold = letters(oc)
+                    near = bool(lold) and (SequenceMatcher(None, lo_, lold).ratio() >= 0.5 or fits(seg, oc) or fits(oc, seg))
+                    if (near and V[vl - 1:vl] not in ('>', '}') and V[vr:vr + 1] not in ('<', '{')
+                            and not re.search(r'[<>{}@\[\]()]', seg) and PM not in seg and not NAMES.search(seg)
+                            and not re.search(r'[,.:;]', seg) and nseg <= max(3, 2 * nn) and nn <= max(3, 2 * nseg)):
+                        dels = [v for v in range(vl, vr) if m.ok_v(v)]
+                        anchor = dels[0] if dels else None
+                        if anchor is not None:
+                            E.dele.update(dels); used.update(range(vl, vr))
+                            E.add_before(anchor, ('text', nc))
+                            done(u, kind, 'שולב', seg, nc, ctx_v(vl), 'נוסח העורך לא מתאים למילה של המגיה – הועדף נוסח המגיה'); continue
             rng2 = now_range(os_, oe_)
             if rng2 is not None and why == 'בקובץ הערוך נוסח שונה במקום הזה' and not all(m.plain_v(v) for v in range(*rng2)):
                 why = 'העורך שינה את המקום הזה במעקב'
@@ -853,11 +915,8 @@ def merge_tracked(files, infos, mroot, m, atoms, anch, pcom, ctext, out_path, au
         # where the editor changed nothing, the proofread wording goes in as it is (spelling and abbreviations too);
         # where he did change something, his spelling and his expansions of abbreviations stay
         touched = not all(m.plain_v(v) for v in vs)
-        if touched and not force and oc and nc:
-            if QUOTE.search(nc) and not QUOTE.search(oc):
-                skip(u, 'ראשי תיבות / מספרים', 'העורך שינה את המקום הזה במעקב – ראשי התיבות נשארים פתוחים כמו אצלו', V[vs[0]:vs[-1] + 1]); continue
-            if len(oc.split()) == len(nc.split()) and all(spelling_only(a_, b_) or letters(a_) == letters(b_) for a_, b_ in zip(oc.split(), nc.split())):
-                skip(u, 'כתיב מלא / חסר', 'העורך שינה את המקום הזה במעקב – הכתיב נשאר כמו אצלו', V[vs[0]:vs[-1] + 1]); continue
+        if touched and not force and nc and fits(V[vs[0]:vs[-1] + 1], nc):
+            skip(u, 'נוסח העורך מתאים', 'נוסח העורך (פתיחת ר"ת / כתיב) מתאים למילה של המגיה – נשאר כמו אצל העורך', V[vs[0]:vs[-1] + 1]); continue
         E.dele.update(vs); used.update(vs)
         if nc: E.add_before(vs[0], ('text', nc))
         done(u, kind, 'שולב', V[vs[0]:vs[-1] + 1], nc or '(נמחק)', ctx_v(vs[0]))
