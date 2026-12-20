@@ -777,7 +777,16 @@ def merge_tracked(files, infos, mroot, m, atoms, anch, pcom, ctext, out_path, au
         if u.get('moved'): continue
         ow = wlist(u['old'], u['os']); nw = [w_ for _, _, w_ in wlist(u['new'], 0)]
         if not ow:
-            if nw: add_sub(u['os'], u['os'], '', ' '.join(nw), u['para'], u['at_par_start'])
+            if nw:
+                txt = ' '.join(nw)
+                if len(nw) > 3:
+                    # a whole passage the proofreader added: his punctuation inside it stays (not at its edges)
+                    raw = re.sub(r'\s+', ' ', u['new']).strip()
+                    a_ = re.search(r"[\u05d0-\u05ea]", raw); b_ = list(re.finditer(r"[\u05d0-\u05ea]['\"\u05f3\u05f4]?", raw))
+                    if a_ and b_:
+                        raw = raw[a_.start():b_[-1].end()]
+                        if [letters(w) for w in raw.split() if letters(w)] == [letters(w) for w in nw]: txt = raw
+                add_sub(u['os'], u['os'], '', txt, u['para'], u['at_par_start'])
             continue
         for tag, i1, i2, j1, j2 in SequenceMatcher(None, [letters(w_) for _, _, w_ in ow], [letters(w_) for w_ in nw], autojunk=False).get_opcodes():
             if tag == 'equal': continue
