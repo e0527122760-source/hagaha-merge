@@ -6,7 +6,7 @@
 
 ## ▶ הפעלה בגוגל (בלי להתקין כלום)
 
-[![פתח ב-Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/e0527122760/hagaha-merge/blob/main/hagaha_colab.ipynb)
+[![פתח ב-Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/e0527122760-source/hagaha-merge/blob/main/hagaha_colab.ipynb)
 
 1. לוחצים על הכפתור **Open in Colab** שלמעלה.
 2. לוחצים על כפתור ההפעלה ▶ שליד "התחל כאן".

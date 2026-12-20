@@ -319,6 +319,10 @@ SKIPW = {'דף', 'שיטה', 'שורה', 'וכו', 'וגו', 'זוהר'}
 CON = re.compile(r'\(\$([^)\]]*)\)\s*\[\$([^\]]*)\]')
 
 
+class HagahaError(Exception):
+    """An error with a message meant for the user."""
+
+
 def merge(model_path, proof_path, out_path, author):
     from lxml import etree
     date = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
@@ -330,6 +334,15 @@ def merge(model_path, proof_path, out_path, author):
         pdoc = z.read('word/document.xml')
         pcom_xml = z.read('word/comments.xml') if 'word/comments.xml' in z.namelist() else None
 
+    # safety: a file that was already merged must not be merged again
+    # (words would be added twice and the proofreader's comments copied twice)
+    dxml = files['word/document.xml'].decode('utf-8', 'ignore')
+    if re.search(r'<w:(?:ins|del)\b[^>]*w:author="%s"' % re.escape(author), dxml):
+        raise HagahaError('הקובץ הערוך כבר עבר שילוב הגהה – יש בו שינויים במעקב בשם "%s".\n'
+                          'שילוב נוסף יכפיל מילים והערות. יש להריץ את הכלי על הקובץ הערוך המקורי\n'
+                          '(לא על קובץ ששמו מסתיים ב"עם הגהה").' % author)
+    if os.path.abspath(model_path) == os.path.abspath(proof_path):
+        raise HagahaError('נבחר אותו קובץ גם כקובץ הערוך וגם כקובץ המוגה.')
     mroot = etree.fromstring(files['word/document.xml'])
     m = Model(mroot); B = m.B; V = m.Vs
     P, anch = read_proof(etree.fromstring(pdoc))
@@ -765,6 +778,8 @@ def main():
         fail('קובץ הפלט לא יכול להיות אחד מקובצי המקור.')
     try:
         merge(a.model, a.proof, out, a.author)
+    except HagahaError as e:
+        fail(str(e))
     except PermissionError:
         fail('לא ניתן לכתוב את %s. אולי הוא פתוח ב-Word? סגור אותו ונסה שוב.' % out)
 
