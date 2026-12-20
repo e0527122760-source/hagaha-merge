@@ -14,7 +14,9 @@
   * מילה שבהגהה כתובה אחרת מבקובץ הערוך – המילה שבקובץ הערוך נמחקת ונכתבת מילת ההגהה.
   * תיקון עורך בסגנון  ($מילה שגויה) [$מילה נכונה]  שהמגיה כבר תיקן בהגהה –
     הצירוף כולו מוחלף במילה הנכונה בלבד.
-  * מילים בודדות (עד 3) שנוספו או חסרות בהגהה – נוספות / נמחקות.
+  * כשהמגיה עבד במעקב אחר שינויים: כל תיקון שלו נבדק ומוכנס בנפרד – כולל הוספות ומחיקות
+    ארוכות ופסקאות שלמות. שינויים של כותב בשם "מחשב" (עריכת מחשב) אינם נחשבים הגהה.
+  * מילים וקטעים שנוספו או חסרים בהגהה – נוספים / נמחקים.
   * קטע קצר שמופיע רק בהגהה ומסומן בהערה "ליתא בוורד" – נוסף.
   * קטע שהמגיה העביר למקום אחר (לפי כתב היד) – נשאר במקומו, ונוספת עליו הערת סקירה
     שמציינת לאן הועבר. התיקונים לקטע נלקחים מהעותק שבמקום החדש (זה שנבדק מול כת"י).
@@ -23,7 +25,9 @@
 הבדלים שנובעים מעבודת העורך עצמה לא משתנים: פיסוק, קודים (<דה> {מז} וכו'),
 פתיחת ראשי תיבות, כתיב מלא/חסר, אלקים/אלהים, מראי מקומות.
 
-הקובץ הערוך המקורי לא משתנה. בנוסף נוצר דוח (קובץ CSV שנפתח באקסל) עם רשימת כל השינויים.
+הקובץ הערוך המקורי לא משתנה. בנוסף נוצר דוח (קובץ CSV שנפתח באקסל): קודם התיקונים שלא שולבו
+ולמה, ואחריהם כל מה ששולב. כותבים "כן" בעמודה "להוסיף" ליד תיקון שרוצים להכניס, ומריצים שוב
+עם הדוח המסומן (‎--marks) – התיקונים המסומנים ייכנסו.
 
 דרישות
 ------
@@ -41,13 +45,15 @@
   אפשרויות:
       -o "פלט.docx"        שם קובץ הפלט (ברירת מחדל: "<שם הקובץ הערוך> - עם הגהה.docx")
       --author "שם"        שם הכותב של השינויים במעקב (ברירת מחדל: הגהה)
+      --marks "דוח.csv"    דוח מסומן מהרצה קודמת: תיקונים עם "כן" בעמודה "להוסיף" ייכנסו
+      --ignore-authors "מחשב"  כותבים שהשינויים שלהם בקובץ המוגה אינם הגהה
 
 ההשוואה עצמה לוקחת כמה דקות בקובץ ארוך – זה תקין.
 """
 
 import sys, os, re, io, copy, bisect, csv, zipfile, datetime, argparse
 from difflib import SequenceMatcher
-from collections import defaultdict
+from collections import defaultdict, Counter
 
 GUI = False
 
@@ -207,7 +213,7 @@ def read_proof(root):
 
 # ----------------------------------------------------------------------------- tracked-change writer
 class Edits:
-    def __init__(self): self.dele = set(); self.ins = {}; self.after = {}
+    def __init__(self): self.dele = set(); self.ins = {}; self.after = {}; self.paras = []
     def add_before(self, v, item): self.ins.setdefault(v, []).append(item)
     def add_after(self, v, item): self.after.setdefault(v, []).append(item)
 
@@ -232,6 +238,15 @@ class Writer:
         w.append(child); return w
 
     def apply(self, model, edits):
+        from lxml import etree
+        # new paragraphs go before the paragraph that holds a given character; find those paragraphs first
+        para_jobs = []
+        for v, text in edits.paras:
+            src = model.Vsrc[v] if 0 <= v < len(model.Vsrc) else None
+            if src is None: continue
+            el = model.runs[src[0]]['el']
+            while el is not None and el.tag != q('p'): el = el.getparent()
+            if el is not None: para_jobs.append((el, text, model.runs[src[0]]['el'].find(q('rPr'))))
         touched = set()
         for v in list(edits.dele) + list(edits.ins) + list(edits.after):
             src = model.Vsrc[v] if 0 <= v < len(model.Vsrc) else None
@@ -283,6 +298,19 @@ class Writer:
                 for rj in range(ri + 1, len(model.runs)):
                     if model.runs[rj]['wrapper'] is wrapper:
                         model.runs[rj]['wrapper'] = model.runs[rj]['el'].getparent()
+        for p, text, rpr in para_jobs:
+            newp = etree.Element(q('p'))
+            ppr = p.find(q('pPr'))
+            ppr = copy.deepcopy(ppr) if ppr is not None else etree.Element(q('pPr'))
+            for old in ppr.findall(q('pPrChange')) + ppr.findall(q('sectPr')): ppr.remove(old)
+            prp = ppr.find(q('rPr'))
+            if prp is None: prp = etree.SubElement(ppr, q('rPr'))
+            for old in prp.findall(q('ins')) + prp.findall(q('del')): prp.remove(old)
+            mark = etree.Element(q('ins')); mark.set(q('id'), self.nid()); mark.set(q('author'), self.author); mark.set(q('date'), self.date)
+            prp.insert(0, mark)
+            newp.append(ppr)
+            newp.append(self.change('ins', self.run(rpr, text)))
+            p.addprevious(newp)
 
 
 # ----------------------------------------------------------------------------- comments part
@@ -323,7 +351,518 @@ class HagahaError(Exception):
     """An error with a message meant for the user."""
 
 
-def merge(model_path, proof_path, out_path, author):
+NAMES = re.compile(r'הוי"ה|יהו"[דה]|אלהי|אלדי|אלקי|אדנ"י|אה"י|אהי"ה|יה"ו|יְהֶוִ"ד|שד"י|צבאו')
+WCH = re.compile(r'[\u05d0-\u05ea\'"\u05f3\u05f4]')
+QUOTE = re.compile(r'[\'"\u05f3\u05f4]')
+DEFAULT_IGNORE = ('מחשב',)          # authors whose tracked changes are machine edits, not proofreading
+
+
+def spelling_only(a, b):
+    """True if a and b differ only by ו/י inserted inside the word (full vs. defective spelling).
+    A swap ו<->י (היא/הוא), a ו at the start (ומתלבש) or at the end (מנרתקו), and plural endings
+    (בחינת/בחינות) are real differences."""
+    la, lb = letters(a), letters(b)
+    if la == lb or len(la) == len(lb):
+        return False
+    s, l = (la, lb) if len(la) < len(lb) else (lb, la)
+    if l[0] != s[0] or l[-1] != s[-1]:
+        return False
+    if l.endswith('ות') and not s.endswith('ות'):
+        return False
+    i = 0
+    for ch in l:
+        if i < len(s) and ch == s[i]:
+            i += 1
+        elif ch not in 'וי':
+            return False
+    return i == len(s)
+
+
+def read_proof_atoms(root):
+    """The proofread file as a stream of characters with their tracked-change history:
+    (char, inserted_by, deleted_by) – an empty string where there is none. Text that one author inserted
+    and another deleted has both. Comment anchors are atom indices."""
+    body = root.find(q('body'))
+    atoms = []; anch = {}
+    def walk(el, ia, da):
+        for ch in el:
+            tag = local(ch)
+            if tag == 'pPr': continue
+            if tag == 'ins': walk(ch, ch.get(q('author')) or '?', da)
+            elif tag == 'del': walk(ch, ia, ch.get(q('author')) or '?')
+            elif tag in CONTAINERS: walk(ch, ia, da)
+            elif tag == 'r':
+                for c in run_chars(ch): atoms.append((c, ia, da))
+            elif tag == 'commentRangeStart': anch.setdefault(ch.get(q('id')), [None, None])[0] = len(atoms)
+            elif tag == 'commentRangeEnd': anch.setdefault(ch.get(q('id')), [None, None])[1] = len(atoms)
+    for p in top_paragraphs(body):
+        walk(p, '', '')
+        ppr = p.find(q('pPr')); rp = ppr.find(q('rPr')) if ppr is not None else None
+        ia = da = ''
+        if rp is not None and rp.find(q('ins')) is not None: ia = rp.find(q('ins')).get(q('author')) or '?'
+        if rp is not None and rp.find(q('del')) is not None: da = rp.find(q('del')).get(q('author')) or '?'
+        atoms.append((PM, ia, da))
+    return atoms, anch
+
+
+class Aligner:
+    """Word alignment of a proof text against the model's base text, with position mapping."""
+    def __init__(self, P, m):
+        self.P, self.m = P, m
+        self.tp, self.tb = toks(P), toks(m.B)
+        self.ops = SequenceMatcher(None, [key(t) for _, t in self.tp], [key(t) for _, t in self.tb], autojunk=False).get_opcodes()
+        self.tp_starts = [s for s, _ in self.tp]; self.tb_starts = [s for s, _ in self.tb]
+        self.p2b = {}
+        for tag, i1, i2, j1, j2 in self.ops:
+            if tag == 'equal':
+                for k in range(i2 - i1): self.p2b[i1 + k] = j1 + k
+        self.op_of = {}
+        for o in self.ops:
+            for k in range(o[1], o[2]): self.op_of[k] = o
+
+    def ptok(self, pos): return bisect.bisect_right(self.tp_starts, pos) - 1
+
+    def words(self, a, b):
+        """indices of the non-space tokens of P that overlap [a, b)"""
+        i = max(0, self.ptok(a)); out = []
+        while i < len(self.tp) and self.tp[i][0] < b:
+            s, t = self.tp[i]
+            if s + len(t) > a and t.strip(): out.append(i)
+            i += 1
+        return out
+
+    def p_to_v(self, ppos, direction):
+        m, tp, tb, p2b = self.m, self.tp, self.tb, self.p2b
+        t = self.ptok(ppos)
+        if t not in p2b and t in self.op_of and self.op_of[t][0] == 'replace':
+            _, i1, i2, j1, j2 = self.op_of[t]
+            j = j1 if direction > 0 else j2 - 1
+            while j1 <= j < j2 and not tb[j][1].strip(): j += direction
+            if j1 <= j < j2:
+                b = tb[j][0] if direction > 0 else tb[j][0] + len(tb[j][1]) - 1
+                if m.Bv[b] is not None and m.ok_v(m.Bv[b]): return m.Bv[b]
+        for step in range(0, 1500):
+            tt = t + step * direction
+            if tt < 0 or tt >= len(tp): break
+            if tt in p2b:
+                j = p2b[tt]
+                off = (min(max(0, ppos - tp[tt][0]), len(tb[j][1]) - 1) if step == 0 else 0) if direction > 0 else len(tb[j][1]) - 1
+                b = tb[j][0] + off
+                for d in range(0, 6000):
+                    bb = b + d * direction
+                    if 0 <= bb < len(m.Bv) and m.Bv[bb] is not None and m.ok_v(m.Bv[bb]): return m.Bv[bb]
+                return None
+        return None
+
+
+class VAligner:
+    """Word alignment of a proof text against the edited file's final (visible) text."""
+    def __init__(self, P, m):
+        self.P, self.m = P, m
+        self.tp, self.tb = toks(P), toks(m.Vs)
+        self.ops = SequenceMatcher(None, [key(t) for _, t in self.tp], [key(t) for _, t in self.tb], autojunk=False).get_opcodes()
+        self.tp_starts = [s for s, _ in self.tp]
+        self.p2b = {}
+        for tag, i1, i2, j1, j2 in self.ops:
+            if tag == 'equal':
+                for k in range(i2 - i1): self.p2b[i1 + k] = j1 + k
+
+    ptok = Aligner.ptok
+    words = Aligner.words
+
+    def p_to_v(self, ppos, direction):
+        m, tp, tb, p2b = self.m, self.tp, self.tb, self.p2b
+        t = self.ptok(ppos)
+        for step in range(0, 1500):
+            tt = t + step * direction
+            if tt < 0 or tt >= len(tp): break
+            if tt in p2b:
+                j = p2b[tt]
+                off = (min(max(0, ppos - tp[tt][0]), len(tb[j][1]) - 1) if step == 0 else 0) if direction > 0 else len(tb[j][1]) - 1
+                v = tb[j][0] + off
+                for d in range(0, 3000):
+                    vv = v + d * direction
+                    if 0 <= vv < len(m.Vs) and m.ok_v(vv): return vv
+                return None
+        return None
+
+
+def strip_codes(s): return re.sub(r'<[^>]*>|\{[^}]*\}|\u00b6', ' ', s)
+
+
+def write_output(files, infos, mroot, croot, m, E, author, date, out_path, log, missed, mode_note=''):
+    from lxml import etree
+    say('כותב את הקובץ החדש...')
+    Writer(author, date).apply(m, E)
+    files['word/document.xml'] = etree.tostring(mroot, xml_declaration=True, encoding='UTF-8', standalone=True)
+    files['word/comments.xml'] = etree.tostring(croot, xml_declaration=True, encoding='UTF-8', standalone=True)
+    with zipfile.ZipFile(out_path, 'w', zipfile.ZIP_DEFLATED) as z:
+        names = [i.filename for i in infos]
+        for name in names:
+            if name.endswith('/'): continue
+            z.writestr(name, files[name])
+        for name in files:
+            if name not in names: z.writestr(name, files[name])
+
+    rows = []
+    for r in log:
+        if len(r) == 4: r = (r[0], 'שולב', r[1], r[2], r[3], '')
+        if len(r) == 6: r = tuple(r) + ('',)
+        rows.append(r)
+    # what was not merged first, so it is the first thing seen in the report
+    rows.sort(key=lambda r: (r[1] != 'לא שולב', r[0] == 'הערת מגיה'))
+    report = os.path.splitext(out_path)[0] + ' - דוח.csv'
+    with open(report, 'w', encoding='utf-8-sig', newline='') as f:
+        w_ = csv.writer(f)
+        w_.writerow(['להוסיף', 'מזהה', 'סוג', 'סטטוס', 'בקובץ הערוך', 'בהגהה / תוצאה', 'הקשר (המילים שלפני)', 'סיבה'])
+        for row in rows: w_.writerow(['', row[6]] + list(row[:6]))
+
+    merged = defaultdict(int); notm = defaultdict(int)
+    for r in rows:
+        (merged if r[1] != 'לא שולב' else notm)[r[0]] += 1
+    summary = '\n'.join('  %s: %d' % (k, v) for k, v in merged.items())
+    if notm:
+        summary += '\n\nלא שולבו (מפורט בדוח):\n' + '\n'.join('  %s: %d' % (k, v) for k, v in notm.items())
+    msg = ('הסתיים!%s\n\nקובץ חדש: %s\nדוח שינויים: %s\n\n%s' % (mode_note, out_path, report, summary)
+           + ('\n  הערות שלא נמצא להן מקום: %d' % missed if missed else ''))
+    say('\n' + msg)
+    if GUI:
+        try:
+            import tkinter as tk
+            from tkinter import messagebox
+            r_ = tk.Tk(); r_.withdraw(); r_.attributes('-topmost', True)
+            messagebox.showinfo('שילוב הגהה', msg, parent=r_); r_.destroy()
+        except Exception:
+            pass
+
+
+def _xlsx_rows(path):
+    """rows of every sheet of an .xlsx file, as lists of strings (no extra packages needed)"""
+    from lxml import etree
+    X = '{http://schemas.openxmlformats.org/spreadsheetml/2006/main}'
+    z = zipfile.ZipFile(path); names = z.namelist(); shared = []
+    if 'xl/sharedStrings.xml' in names:
+        for si in etree.fromstring(z.read('xl/sharedStrings.xml')).iter(X + 'si'):
+            shared.append(''.join(t.text or '' for t in si.iter(X + 't')))
+    out = []
+    for n in sorted(x for x in names if x.startswith('xl/worksheets/sheet') and x.endswith('.xml')):
+        for row in etree.fromstring(z.read(n)).iter(X + 'row'):
+            cells = {}
+            for c in row.iter(X + 'c'):
+                ref = c.get('r', ''); col = 0
+                for ch in re.match(r'[A-Z]*', ref).group(): col = col * 26 + ord(ch) - 64
+                v = c.find(X + 'v'); t = c.get('t')
+                if t == 's' and v is not None: val = shared[int(v.text)]
+                elif t == 'inlineStr': val = ''.join(x.text or '' for x in c.iter(X + 't'))
+                elif t == 'b' and v is not None: val = 'TRUE' if v.text == '1' else ''
+                else: val = v.text if v is not None else ''
+                cells[col] = val or ''
+            if cells: out.append([cells.get(i, '') for i in range(1, max(cells) + 1)])
+    return out
+
+
+def read_marks(path):
+    """ids of the corrections marked in the report's "להוסיף" column"""
+    if path.lower().endswith('.xlsx'):
+        rows = _xlsx_rows(path)
+    else:
+        rows = None
+        for enc in ('utf-8-sig', 'cp1255'):
+            try:
+                with open(path, encoding=enc, newline='') as f: rows = list(csv.reader(f)); break
+            except UnicodeDecodeError:
+                continue
+        if rows is None: raise HagahaError('לא ניתן לקרוא את הדוח המסומן: ' + path)
+    ids = set(); col_m = col_i = None
+    for r in rows:
+        if col_m is None:
+            if 'להוסיף' in r and 'מזהה' in r: col_m, col_i = r.index('להוסיף'), r.index('מזהה')
+            continue
+        if len(r) <= max(col_m, col_i): continue
+        mark = (r[col_m] or '').strip().lower()
+        if mark and mark not in ('לא', 'no', 'false', '0', 'n'):
+            try: ids.add(int(float(r[col_i])))
+            except ValueError: pass
+    if col_m is None: raise HagahaError('בדוח המסומן לא נמצאו העמודות "להוסיף" ו"מזהה".')
+    return ids
+
+
+def merge_tracked(files, infos, mroot, m, atoms, anch, pcom, ctext, out_path, author, date, is_proof, forced=frozenset()):
+    """The proofread file holds the proofreader's corrections as tracked changes: apply each one to the model."""
+    from lxml import etree
+    B, V = m.B, m.Vs
+    # Other authors' changes (e.g. a machine edit) are taken as accepted or as rejected, whichever brings
+    # the proof closer to the edited file's own source text; the proofreader's changes are what we apply.
+    def text_of(side, others):
+        def acc(a): return (side == 'new') if is_proof(a) else others
+        return [(not ia or acc(ia)) and (not da or not acc(da)) for c, ia, da in atoms]
+    bw = [key(t) for _, t in toks(V) if t.strip()]
+    best = None
+    for others in (False, True):
+        inc = text_of('base', others)
+        cand = [key(t) for _, t in toks(''.join(c for (c, ia, da), x in zip(atoms, inc) if x)) if t.strip()]
+        # compare a stretch of words from the middle of the text with the edited file's source
+        mid = len(cand) // 2; a0 = max(0, mid - 1500); seg = cand[a0:a0 + 3000]
+        r0 = int(a0 * len(bw) / max(1, len(cand)))
+        sc = sum(b.size for b in SequenceMatcher(None, seg, bw[max(0, r0 - 1000):r0 + 4000], autojunk=False).get_matching_blocks())
+        if best is None or sc > best[0]: best = (sc, others, inc)
+    others = best[1]; inc_b = best[2]; inc_n = text_of('new', others)
+    opos = [0] * (len(atoms) + 1); o = []
+    for i, (c, ia, da) in enumerate(atoms):
+        opos[i] = len(o)
+        if inc_b[i]: o.append(c)
+    opos[len(atoms)] = len(o)
+    O = ''.join(o)                                  # the proof before the proofreader's changes
+
+    say('משווה בין הקבצים (עלול לקחת כמה דקות)...')
+    al = VAligner(O, m); tp, tb = al.tp, al.tb
+
+    # --- the proofreader's corrections, each widened to whole words
+    idx = [i for i, (c, ia, da) in enumerate(atoms) if inc_b[i] != inc_n[i] and c != PM]
+    regions = []
+    for i in idx:
+        s = i
+        while s > 0 and WCH.match(atoms[s - 1][0]): s -= 1
+        e = i + 1
+        while e < len(atoms) and WCH.match(atoms[e][0]): e += 1
+        if regions and s <= regions[-1][1]: regions[-1][1] = max(regions[-1][1], e)
+        else: regions.append([s, e])
+    def para_after(e):
+        k = e
+        while k < len(atoms) and atoms[k][0] != PM and not WCH.match(atoms[k][0]) and inc_n[k] and not inc_b[k]: k += 1
+        return k if k < len(atoms) and atoms[k][0] == PM and inc_n[k] and not inc_b[k] else None
+    units = []
+    for s, e in regions:
+        old = ''.join(atoms[i][0] for i in range(s, e) if inc_b[i])
+        new = ''.join(atoms[i][0] for i in range(s, e) if inc_n[i])
+        if letters(old) == letters(new): continue                       # punctuation only: the editor's domain
+        units.append({'id': len(units) + 1, 'os': opos[s], 'oe': opos[e], 'old': old, 'new': new, 'ins_at': opos[s], 'para': para_after(e),
+                      'at_par_start': s == 0 or atoms[s - 1][0] == PM})
+
+    E = Edits(); log = []; used = set()
+    def e_at(u): return u['para'] if u['at_par_start'] else None
+    def ctx_o(pos, n=35): return O[max(0, pos - n):pos].replace(PM, ' / ')
+    def ctx_v(v, n=35): return V[max(0, v - n):v].replace(PM, ' / ')
+    def skip(u, kind, reason, model_txt=''):
+        log.append((kind, 'לא שולב', model_txt or u['old'].strip(), u['new'].strip() or '(נמחק)', ctx_o(u['os']), reason, u['id']))
+    def done(u, kind, status, model_txt, proof_txt, ctx, reason=''):
+        if u['id'] in forced and status == 'שולב': reason = (reason + ' ' if reason else '') + '(לפי סימון בדוח)'
+        log.append((kind, status, model_txt, proof_txt, ctx, reason, u['id']))
+
+    con = [(mt.span(), mt.span(1), mt.span(2), mt.group(1), mt.group(2)) for mt in CON.finditer(V)]
+
+    # --- moves: a long passage deleted in one place and inserted in another
+    longdel = [u for u in units if len(letters(u['old'])) >= 100 and len(letters(u['new'])) < 0.2 * len(letters(u['old']))]
+    longins = [u for u in units if len(letters(u['new'])) >= 100 and len(letters(u['old'])) < 0.2 * len(letters(u['new']))]
+    moves = []
+    for ui in longins:
+        best, br = None, 0.0
+        for ud in longdel:
+            if ud.get('moved'): continue
+            r = SequenceMatcher(None, letters(ui['new']), letters(ud['old']), autojunk=False)
+            if r.real_quick_ratio() < 0.7 or r.quick_ratio() < 0.7: continue
+            rr = r.ratio()
+            if rr > br: best, br = ud, rr
+        if best is not None and br >= 0.75:
+            ui['moved'] = best['moved'] = True
+            moves.append((best, ui, br))
+
+    def local_js(ws):
+        """the words ws were not matched one by one: look for the same words in the edited file between the
+        nearest matched words on either side"""
+        lo = next((w for w in range(ws[0] - 1, max(-1, ws[0] - 60), -1) if w in al.p2b), None)
+        hi = next((w for w in range(ws[-1] + 1, min(len(tp), ws[-1] + 60)) if w in al.p2b), None)
+        if lo is None or hi is None: return None
+        j1, j2 = al.p2b[lo] + 1, al.p2b[hi]
+        if j2 - j1 > 80: return None
+        want = [key(tp[w][1]) for w in ws]
+        cand = [j for j in range(j1, j2) if tb[j][1].strip()]
+        for k in range(len(cand) - len(want) + 1):
+            seq = cand[k:k + len(want)]
+            if [key(tb[j][1]) for j in seq] == want and all(seq[i + 1] - seq[i] == ws[i + 1] - ws[i] for i in range(len(seq) - 1)):
+                return seq
+        return None
+
+    def v_span(os_, oe_):
+        """positions in the edited file's text of the source text O[os_:oe_], or a reason why not"""
+        ws = al.words(os_, oe_)
+        if not ws: return None, 'לא נמצא המקום בקובץ הערוך'
+        js = [al.p2b.get(w) for w in ws]
+        if None in js or any(js[k + 1] - js[k] != ws[k + 1] - ws[k] for k in range(len(js) - 1)):
+            js = local_js(ws)
+            if js is None: return None, 'בקובץ הערוך נוסח שונה במקום הזה'
+        v1, v2 = tb[js[0]][0], tb[js[-1]][0] + len(tb[js[-1]][1])
+        vs = list(range(v1, v2))
+        if not all(m.ok_v(v) for v in vs): return None, 'העורך שינה את המקום הזה'
+        return vs, ''
+
+    def in_con(v1, v2):
+        return next((c for c in con if not (v2 <= c[0][0] or v1 >= c[0][1])), None)
+
+    def now_range(os_, oe_):
+        ws = al.words(os_, oe_)
+        if not ws: return None
+        lo = next((w for w in range(ws[0] - 1, max(-1, ws[0] - 60), -1) if w in al.p2b), None)
+        hi = next((w for w in range(ws[-1] + 1, min(len(tp), ws[-1] + 60)) if w in al.p2b), None)
+        if lo is None or hi is None: return None
+        vl = tb[al.p2b[lo]][0] + len(tb[al.p2b[lo]][1]); vr = tb[al.p2b[hi]][0]
+        return (vl, vr) if 0 <= vr - vl <= 400 else None
+
+    def now_text(os_, oe_):
+        """what the edited file shows where O[os_:oe_] stood"""
+        ws = al.words(os_, oe_)
+        if not ws: return None
+        lo = next((w for w in range(ws[0] - 1, max(-1, ws[0] - 60), -1) if w in al.p2b), None)
+        hi = next((w for w in range(ws[-1] + 1, min(len(tp), ws[-1] + 60)) if w in al.p2b), None)
+        if lo is None or hi is None: return None
+        vl = tb[al.p2b[lo]][0] + len(tb[al.p2b[lo]][1]); vr = tb[al.p2b[hi]][0]
+        if vr - vl > 400 or vr < vl: return None
+        return V[vl:vr]
+
+    say('משלב את תיקוני המגיה...')
+    for u in units:
+        if u.get('moved'): continue
+        oc, nc = u['old'].strip(), u['new'].strip()
+        short = len(oc.split()) <= 3 and len(nc.split()) <= 3
+        force = u['id'] in forced
+        # the editor's own domain (as agreed): spelling, holy names, abbreviations – unless marked in the report
+        if short and oc and nc and not force:
+            if NAMES.search(oc) or NAMES.search(nc):
+                skip(u, 'שמות קודש', 'העורך כותב שמות קודש בנוסח אחיד'); continue
+            if QUOTE.search(nc) and not QUOTE.search(oc):
+                skip(u, 'ראשי תיבות / מספרים', 'המגיה כתב ראשי תיבות כמו בכת"י – פתיחתם היא עבודת העורך'); continue
+            if len(oc.split()) == len(nc.split()) and all(spelling_only(a_, b_) or letters(a_) == letters(b_)
+                                                         for a_, b_ in zip(oc.split(), nc.split())):
+                skip(u, 'כתיב מלא / חסר', 'הבדל כתיב (ו/י) – הכלי משאיר את כתיב העורך'); continue
+        kind = 'הוספה ארוכה' if len(nc.split()) > 3 and not oc else ('מחיקה ארוכה' if len(oc.split()) > 3 and not nc
+               else ('החלפת מילה' if oc and nc else ('הוספת מילה' if nc else 'מחיקת מילה')))
+        lead = len(u['old']) - len(u['old'].lstrip())
+        os_ = u['os'] + lead; oe_ = os_ + len(oc)
+        if not oc:
+            new_para = e_at(u) is not None
+            ws = al.words(max(0, u['os'] - 300), u['os'])
+            nx = al.words(u['os'], u['os'] + 300)
+            prev_m = next((w for w in reversed(ws[-30:]) if w in al.p2b), None)
+            next_m = next((w for w in nx[:30] if w in al.p2b), None)
+            if new_para and next_m is not None:
+                # a whole paragraph that the proofreader added: a new paragraph before the next one
+                v = tb[al.p2b[next_m]][0]
+                while v > 0 and V[v - 1] != PM: v -= 1
+                if m.Vsrc[v] is None or ('p', v) in used:
+                    skip(u, kind, 'לא נמצא המקום בקובץ הערוך'); continue
+                E.paras.append((v, nc)); used.add(('p', v))
+                done(u, 'הוספת פסקה', 'שולב', '', nc, ctx_v(v)); continue
+            ok = prev_m is not None and next_m is not None and prev_m == (ws[-1] if ws else None)
+            if ok:
+                vgap = V[tb[al.p2b[prev_m]][0] + len(tb[al.p2b[prev_m]][1]):tb[al.p2b[next_m]][0]]
+                ok = al.p2b[next_m] > al.p2b[prev_m] and not letters(strip_codes(vgap)) and next_m == (nx[0] if nx else None)
+            approx = False
+            if not ok and (len(nc.split()) >= 8 or force) and prev_m is not None and prev_m in ws[-6:]:
+                ok = approx = True            # a long addition: after the nearest matching word, to be checked
+            if not ok:
+                skip(u, kind, 'לא נמצא המקום בקובץ הערוך'); continue
+            j = al.p2b[prev_m]; v = tb[j][0] + len(tb[j][1]) - 1
+            if not m.ok_v(v) or v in used:
+                skip(u, kind, 'העורך שינה את המקום הזה'); continue
+            E.add_after(v, ('text', ' ' + nc)); used.add(v)
+            done(u, kind, 'שולב', '', nc, ctx_v(v + 1), 'מיקום משוער – לבדוק שההוספה במקום הנכון' if approx else ''); continue
+        vs, why = v_span(os_, oe_)
+        if vs is None:
+            # maybe the editor marked this very correction as ($x) [$y]
+            c = None
+            ws = [w for w in al.words(max(0, os_ - 60), os_) if w in al.p2b]
+            if ws:
+                v0 = tb[al.p2b[ws[-1]]][0] + len(tb[al.p2b[ws[-1]]][1])
+                c = in_con(v0, v0 + max(1, len(oc)) + 12)
+            if c:
+                if letters(c[4]) == letters(nc):
+                    (s, e), _, (ys, ye), x, y = c
+                    dels = [v for v in range(s, e) if not (ys <= v < ye)]
+                    if all(m.ok_v(v) for v in dels) and not (set(dels) & used):
+                        E.dele.update(dels); used.update(dels)
+                        done(u, 'תיקון בסוגריים', 'שולב', V[s:e], y, ctx_v(s)); continue
+            cur = now_text(os_, oe_)
+            if cur is not None and letters(nc) and letters(strip_codes(cur)) == letters(nc):
+                done(u, kind, 'כבר בקובץ', cur.strip(), nc, ctx_o(u['os']), 'העורך כבר כתב כמו ההגהה'); continue
+            if force:
+                rng = now_range(os_, oe_)
+                if rng is not None and not (set(range(*rng)) & used):
+                    vl, vr = rng
+                    while vl < vr and V[vl].isspace(): vl += 1
+                    while vr > vl and V[vr - 1].isspace(): vr -= 1
+                    dels = [v for v in range(vl, vr) if m.ok_v(v)]
+                    anchor = dels[0] if dels else (vl - 1 if m.ok_v(vl - 1) else None)
+                    if anchor is not None:
+                        E.dele.update(dels); used.update(range(vl, vr))
+                        if nc:
+                            if dels: E.add_before(anchor, ('text', nc))
+                            else: E.add_after(anchor, ('text', ' ' + nc))
+                        done(u, kind, 'שולב', V[vl:vr], nc or '(נמחק)', ctx_v(vl), 'הנוסח של העורך הוחלף בנוסח ההגהה'); continue
+            skip(u, kind, why, (cur or '').strip()[:120]); continue
+        if set(vs) & used:
+            skip(u, kind, 'חופף לתיקון אחר'); continue
+        c = in_con(vs[0], vs[-1] + 1)
+        if c and not force:
+            (s, e), _, (ys, ye), x, y = c
+            if letters(y) == letters(nc):
+                dels = [v for v in range(s, e) if not (ys <= v < ye)]
+                if all(m.ok_v(v) for v in dels) and not (set(dels) & used):
+                    E.dele.update(dels); used.update(dels)
+                    done(u, 'תיקון בסוגריים', 'שולב', V[s:e], y, ctx_v(s)); continue
+            skip(u, kind, 'העורך סימן במקום הזה תיקון אחר', V[s:e]); continue
+        E.dele.update(vs); used.update(vs)
+        if nc: E.add_before(vs[0], ('text', nc))
+        done(u, kind, 'שולב', V[vs[0]:vs[-1] + 1], nc or '(נמחק)', ctx_v(vs[0]))
+
+    # --- comments
+    croot = comments_root(files)
+    cids = [int(x.get(q('id'))) for x in croot.iter(q('comment'))]
+    next_cid = [max(cids + [0]) + 1]
+    def anchor_comment(v1, v2, element):
+        new = next_cid[0]; next_cid[0] += 1
+        element.set(q('id'), str(new)); croot.append(element)
+        st = etree.Element(q('commentRangeStart')); st.set(q('id'), str(new))
+        en = etree.Element(q('commentRangeEnd')); en.set(q('id'), str(new))
+        rr = etree.Element(q('r')); cr = etree.SubElement(rr, q('commentReference')); cr.set(q('id'), str(new))
+        E.add_before(v1, ('xml', st)); E.add_after(v2, ('xml', en)); E.add_after(v2, ('xml', rr))
+    def note(v1, v2, text):
+        c = etree.Element(q('comment')); c.set(q('author'), author); c.set(q('date'), date); c.set(q('initials'), author[:1])
+        pp = etree.SubElement(c, q('p')); r0 = etree.SubElement(pp, q('r')); t0 = etree.SubElement(r0, q('t')); t0.text = text
+        anchor_comment(v1, v2, c)
+
+    missed = 0
+    for cid, (s, e) in sorted(anch.items(), key=lambda x: x[1][0] or 0):
+        if s is None or cid not in pcom: continue
+        if e is None: e = s + 1
+        os_, oe_ = opos[min(s, len(atoms))], opos[min(max(s, e - 1), len(atoms))]
+        v1 = al.p_to_v(os_, +1); v2 = al.p_to_v(max(os_, oe_), -1)
+        if v1 is None: v1 = v2
+        if v2 is None: v2 = v1
+        if v1 is None: missed += 1; continue
+        if v2 < v1: v2 = v1
+        anchor_comment(v1, v2, copy.deepcopy(pcom[cid]))
+        log.append(('הערת מגיה', V[v1:v2 + 1][:60].replace(PM, ' / '), ctext.get(cid, ''), ''))
+
+    # --- moved passages: leave the text where it is, add a note saying where the proofreader moved it
+    for ud, ui, ratio in moves:
+        lead = len(ud['old']) - len(ud['old'].lstrip()); os_ = ud['os'] + lead; oe_ = os_ + len(ud['old'].strip())
+        va = al.p_to_v(os_, +1); vb = al.p_to_v(max(os_, oe_ - 1), -1)
+        vd = al.p_to_v(max(0, ui['os'] - 1), -1)
+        if va is None or vb is None or vd is None:
+            skip(ud, 'קטע שהועבר', 'לא נמצא המקום בקובץ הערוך'); continue
+        while vd + 1 < len(V) and not V[vd + 1].isspace() and V[vd + 1] != PM and m.ok_v(vd + 1): vd += 1
+        words = strip_codes(V[max(0, vd - 200):vd + 1]).split()[-6:]
+        text = 'בהגהה קטע זה הועבר למקום אחר: אחרי המילים "%s"' % ' '.join(words)
+        if ratio < 0.98: text += '. בנוסח שבמקום החדש יש גם תיקונים – יש להשוות.'
+        note(va, max(va, vb), text)
+        log.append(('קטע שהועבר', V[va:va + 60].replace(PM, ' / '), text, ''))
+
+    nprf = sum(1 for r in log if r[0] not in ('הערת מגיה', 'קטע שהועבר'))
+    write_output(files, infos, mroot, croot, m, E, author, date, out_path, log, missed,
+                 mode_note='\n(בקובץ המוגה נמצאו %d תיקוני מגיה במעקב אחר שינויים, וכל אחד מהם נבדק)' % nprf)
+
+
+def merge(model_path, proof_path, out_path, author, ignore_authors=DEFAULT_IGNORE, marks_path=None):
     from lxml import etree
     date = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
 
@@ -345,11 +884,26 @@ def merge(model_path, proof_path, out_path, author):
         raise HagahaError('נבחר אותו קובץ גם כקובץ הערוך וגם כקובץ המוגה.')
     mroot = etree.fromstring(files['word/document.xml'])
     m = Model(mroot); B = m.B; V = m.Vs
-    P, anch = read_proof(etree.fromstring(pdoc))
+    proot = etree.fromstring(pdoc)
     pcom = {}
     if pcom_xml is not None:
         pcom = {x.get(q('id')): x for x in etree.fromstring(pcom_xml).iter(q('comment'))}
     ctext = {k: ''.join(x.itertext()).strip() for k, x in pcom.items()}
+
+    # the proofreader's corrections as tracked changes? then apply each one directly
+    ignore = tuple(x for x in (ignore_authors or ()) if x)
+    def is_proof(a): return bool(a) and a != author and not any(x in a for x in ignore)
+    atoms, anch_atoms = read_proof_atoms(proot)
+    n_tracked = sum(1 for c, k, a in atoms if k in 'ID' and is_proof(a) and c != PM)
+    if n_tracked >= 5:
+        say('בקובץ המוגה יש תיקוני מגיה במעקב אחר שינויים – כל תיקון ייבדק וישולב בנפרד.')
+        forced = read_marks(marks_path) if marks_path else set()
+        if forced: say('תיקונים שסומנו בדוח להוספה: %d' % len(forced))
+        return merge_tracked(files, infos, mroot, m, atoms, anch_atoms, pcom, ctext, out_path, author, date, is_proof, forced)
+    if marks_path:
+        say('שים לב: סימון תיקונים בדוח עובד רק כשבקובץ המוגה התיקונים מסומנים במעקב אחר שינויים.')
+
+    P, anch = read_proof(proot)
 
     # --- global alignment (word tokens)
     say('משווה בין הקבצים (עלול לקחת כמה דקות)...')
@@ -544,6 +1098,8 @@ def merge(model_path, proof_path, out_path, author):
     def nzl_skip(pos, lb): return any(a <= pos <= b + 1 and lb == w_ for a, b, w_ in nzl)
 
     # --- 2. single-word differences
+    def nm(kind, model_txt, proof_txt, pos, reason):
+        log.append((kind, 'לא שולב', model_txt, proof_txt, P[max(0, pos - 35):pos].replace(PM, ' / '), reason, ''))
     for tag, i1, i2, j1, j2 in ops:
         if tag != 'replace': continue
         pw = [t for _, t in tp[i1:i2] if t.strip()]; bwd = [(s, t) for s, t in tb[j1:j2] if t.strip()]
@@ -552,43 +1108,57 @@ def merge(model_path, proof_path, out_path, author):
         for pword, (bpos, bword) in zip(pw, bwd):
             lp, lb = letters(pword), letters(bword)
             if lp == lb or not lp or not lb: continue
-            if abs(len(lp) - len(lb)) > 1: continue                                   # abbreviation expansions
+            if abs(len(lp) - len(lb)) > 1 and (QUOTE.search(pword) or QUOTE.search(bword)): continue   # abbreviation expansions
             if re.search(r"['׳]$", pword) and lb.startswith(lp): continue
             if ('"' in pword) != ('"' in bword): continue
             if nzl_skip(tp[i1][0], lb): continue
-            if lp.replace('ו', '').replace('י', '') == lb.replace('ו', '').replace('י', ''): continue   # full/defective spelling
-            if 'אלק' in lp and lp.replace('ק', 'ה') == lb: continue
             if lp in SKIPW or lb in SKIPW: continue                                   # headings (דף/שיטה/שורה)
+            if NAMES.search(pword) or NAMES.search(bword):
+                nm('שמות קודש', bword, pword, tp[i1][0], 'העורך כותב שמות קודש בנוסח אחיד'); continue
+            if spelling_only(pword, bword):
+                nm('כתיב מלא / חסר', bword, pword, tp[i1][0], 'הבדל כתיב (ו/י) – הכלי משאיר את כתיב העורך'); continue
+            if 'אלק' in lp and lp.replace('ק', 'ה') == lb: continue
             one_letter = 2 <= len(lp) == len(lb) <= 3 and sum(x_ != y_ for x_, y_ in zip(lp, lb)) == 1
-            if not one_letter and SequenceMatcher(None, lp, lb).ratio() < 0.6: continue
+            if not one_letter and SequenceMatcher(None, lp, lb).ratio() < 0.6:
+                nm('החלפת מילה', bword, pword, tp[i1][0], 'המילים שונות מדי – ייתכן שאינן מקבילות, לבדוק'); continue
             b1, b2 = bpos, bpos + len(bword)
             if bword.startswith("'") and not pword.startswith("'"): b1 += 1
             if bword.endswith("'") and not pword.endswith("'") and not re.search(r"['׳]$", pword): b2 -= 1
             vs = vis_range(b1, b2)
-            if vs is None or in_con(vs[0], vs[-1] + 1): continue
+            if vs is None:
+                nm('החלפת מילה', bword, pword, tp[i1][0], 'העורך מחק או שינה את המקום הזה'); continue
+            if in_con(vs[0], vs[-1] + 1): continue
             E.dele.update(vs); E.add_before(vs[0], ('text', pword))
             log.append(('החלפת מילה', B[b1:b2], pword, ctx(vs[0])))
 
-    # --- 3. single words added / missing
+    # --- 3. words added / missing (long additions of the proofreader included)
     for tag, i1, i2, j1, j2 in ops:
         if tag == 'delete':                       # in proof only -> add
             words = [t for _, t in tp[i1:i2] if t.strip()]
-            if not (1 <= len(words) <= 3) or not all(PLAIN.match(w_) for w_ in words) or any(w_ in SKIPW for w_ in words): continue
-            if j1 == 0 or j1 >= len(tb): continue
-            bprev = tb[j1 - 1]; bpos = bprev[0] + len(bprev[1]) - 1
-            if re.search(r'[@¶(){}<>\[\]]', P[max(0, tp[i1][0] - 3): tp[i2 - 1][0] + len(tp[i2 - 1][1]) + 3]): continue
-            v = m.Bv[bpos] if bpos < len(m.Bv) else None
-            if v is None or not m.plain_v(v): continue
             text = ''.join(t for _, t in tp[i1:i2])
+            heb = [w_ for w_ in words if letters(w_)]
+            if not heb or any(w_ in SKIPW for w_ in words): continue
+            if len(heb) <= 3 and not all(PLAIN.match(w_) for w_ in words): continue
+            if j1 == 0 or j1 >= len(tb): continue
+            ps_, pe_ = tp[i1][0], tp[i2 - 1][0] + len(tp[i2 - 1][1])
+            if re.search(r'[@\u00b6{}<>]', P[max(0, ps_ - 3):pe_ + 3]):
+                if len(heb) > 3: nm('הוספה ארוכה', '', text.strip()[:300], ps_, 'ההוספה כוללת מעבר פסקה או קוד – לא שולבה, לבדוק')
+                continue
+            if len(heb) > 3 and len(letters(text)) >= 60 and locate(ps_, pe_) is not None: continue   # a copy of text found elsewhere (moved)
+            bprev = tb[j1 - 1]; bpos = bprev[0] + len(bprev[1]) - 1
+            v = m.Bv[bpos] if bpos < len(m.Bv) else None
+            if v is None or not m.plain_v(v):
+                if len(heb) > 3: nm('הוספה ארוכה', '', text.strip()[:300], ps_, 'לא נמצא המקום בקובץ הערוך')
+                continue
             if not text.startswith(' ') and V[v] != ' ': text = ' ' + text.lstrip()
             if text.endswith(' ') and V[v + 1:v + 2] == ' ': text = text.rstrip()
             E.add_after(v, ('text', text))
-            log.append(('הוספת מילה', '', text.strip(), ctx(v + 1)))
+            log.append(('הוספה ארוכה' if len(heb) > 3 else 'הוספת מילה', '', text.strip(), ctx(v + 1)))
         elif tag == 'insert':                     # in model only -> delete
             words = [t for _, t in tb[j1:j2] if t.strip()]
             if not (1 <= len(words) <= 3) or not all(PLAIN.match(w_) for w_ in words) or any(w_ in SKIPW for w_ in words): continue
             b1 = tb[j1][0]; b2 = tb[j2 - 1][0] + len(tb[j2 - 1][1])
-            if re.search(r'[¶(){}<>\[\]$]', B[max(0, b1 - 3):b2 + 3]): continue
+            if re.search(r'[\u00b6(){}<>\[\]$]', B[max(0, b1 - 3):b2 + 3]): continue
             vs = vis_range(b1, b2)
             if vs is None or in_con(vs[0], vs[-1] + 1): continue
             E.dele.update(vs)
@@ -697,38 +1267,7 @@ def merge(model_path, proof_path, out_path, author):
         log.append(('קטע שהועבר', V[va:va + 60].replace(PM, ' / '), text, ''))
 
     # --- write
-    say('כותב את הקובץ החדש...')
-    Writer(author, date).apply(m, E)
-    files['word/document.xml'] = etree.tostring(mroot, xml_declaration=True, encoding='UTF-8', standalone=True)
-    files['word/comments.xml'] = etree.tostring(croot, xml_declaration=True, encoding='UTF-8', standalone=True)
-    with zipfile.ZipFile(out_path, 'w', zipfile.ZIP_DEFLATED) as z:
-        names = [i.filename for i in infos]
-        for name in names:
-            if name.endswith('/'): continue
-            z.writestr(name, files[name])
-        for name in files:
-            if name not in names: z.writestr(name, files[name])
-
-    report = os.path.splitext(out_path)[0] + ' - דוח.csv'
-    with open(report, 'w', encoding='utf-8-sig', newline='') as f:
-        w_ = csv.writer(f)
-        w_.writerow(['סוג', 'בקובץ הערוך', 'בהגהה / תוצאה', 'הקשר (המילים שלפני)'])
-        for row in log: w_.writerow(row)
-
-    counts = defaultdict(int)
-    for row in log: counts[row[0]] += 1
-    summary = '\n'.join('  %s: %d' % (k, v) for k, v in counts.items())
-    msg = ('הסתיים!\n\nקובץ חדש: %s\nדוח שינויים: %s\n\n%s' % (out_path, report, summary)
-           + ('\n  הערות שלא נמצא להן מקום: %d' % missed if missed else ''))
-    say('\n' + msg)
-    if GUI:
-        try:
-            import tkinter as tk
-            from tkinter import messagebox
-            r_ = tk.Tk(); r_.withdraw(); r_.attributes('-topmost', True)
-            messagebox.showinfo('שילוב הגהה', msg, parent=r_); r_.destroy()
-        except Exception:
-            pass
+    write_output(files, infos, mroot, croot, m, E, author, date, out_path, log, missed)
 
 
 # ----------------------------------------------------------------------------- entry point
@@ -742,6 +1281,9 @@ def main():
     ap.add_argument('proof', nargs='?', help='הקובץ המוגה (docx)')
     ap.add_argument('-o', '--output', help='קובץ הפלט')
     ap.add_argument('--author', default='הגהה', help='שם הכותב של השינויים במעקב')
+    ap.add_argument('--marks', help='דוח מסומן (csv או xlsx): התיקונים שסומנו בעמודה "להוסיף" יתווספו')
+    ap.add_argument('--ignore-authors', default=','.join(DEFAULT_IGNORE),
+                    help='שמות כותבים (מופרדים בפסיק) שהשינויים שלהם בקובץ המוגה אינם הגהה, למשל עריכת מחשב')
     a = ap.parse_args()
 
     if not a.model or not a.proof:
@@ -759,6 +1301,10 @@ def main():
             a.proof = a.proof or filedialog.askopenfilename(parent=root, title='2. בחר את הקובץ המוגה', filetypes=ft,
                                                             initialdir=os.path.dirname(a.model))
             if not a.proof: sys.exit(0)
+            from tkinter import messagebox
+            if not a.marks and messagebox.askyesno('שילוב הגהה', 'יש לך דוח מסומן (עמודה "להוסיף") מהרצה קודמת על אותם קבצים?\n\nאם לא – לחץ "לא".', parent=root):
+                a.marks = filedialog.askopenfilename(parent=root, title='3. בחר את הדוח המסומן', initialdir=os.path.dirname(a.model),
+                                                     filetypes=[('דוח', '*.csv *.xlsx')]) or None
             root.destroy()
         except Exception:
             GUI = False
@@ -777,7 +1323,7 @@ def main():
     if os.path.abspath(out) in (os.path.abspath(a.model), os.path.abspath(a.proof)):
         fail('קובץ הפלט לא יכול להיות אחד מקובצי המקור.')
     try:
-        merge(a.model, a.proof, out, a.author)
+        merge(a.model, a.proof, out, a.author, tuple(x.strip() for x in a.ignore_authors.split(',')), a.marks)
     except HagahaError as e:
         fail(str(e))
     except PermissionError:
