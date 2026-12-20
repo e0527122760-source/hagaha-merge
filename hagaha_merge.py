@@ -720,28 +720,46 @@ def merge_tracked(files, infos, mroot, m, atoms, anch, pcom, ctext, out_path, au
         return V[vl:vr]
 
     say('משלב את תיקוני המגיה...')
+    # Inside each correction only the words that changed are replaced, so the editor's punctuation stays;
+    # none of the proofreader's punctuation goes in.
+    def wlist(text, base):
+        out = []
+        for mm in re.finditer(r"[\u05d0-\u05ea'\"\u05f3\u05f4]+", text):
+            w_ = mm.group(); st = mm.start()
+            while w_ and QUOTE.match(w_[0]): w_ = w_[1:]; st += 1
+            if letters(w_): out.append((base + st, base + st + len(w_), w_))
+        return out
+    subs = []; nid_ = [0]
+    def add_sub(os_, oe_, old, new, para=None, at_start=False):
+        nid_[0] += 1
+        subs.append({'id': nid_[0], 'os': os_, 'oe': oe_, 'old': old, 'new': new, 'para': para, 'at_par_start': at_start})
     for u in units:
         if u.get('moved'): continue
+        ow = wlist(u['old'], u['os']); nw = [w_ for _, _, w_ in wlist(u['new'], 0)]
+        if not ow:
+            if nw: add_sub(u['os'], u['os'], '', ' '.join(nw), u['para'], u['at_par_start'])
+            continue
+        for tag, i1, i2, j1, j2 in SequenceMatcher(None, [letters(w_) for _, _, w_ in ow], [letters(w_) for w_ in nw], autojunk=False).get_opcodes():
+            if tag == 'equal': continue
+            if i1 == i2:                                   # words added between two old words
+                pos = ow[i1 - 1][1] if i1 > 0 else ow[0][0]
+                add_sub(pos, pos, '', ' '.join(nw[j1:j2]))
+            else:
+                add_sub(ow[i1][0], ow[i2 - 1][1], O[ow[i1][0]:ow[i2 - 1][1]], ' '.join(nw[j1:j2]))
+
+    for u in subs:
         oc, nc = u['old'].strip(), u['new'].strip()
-        short = len(oc.split()) <= 3 and len(nc.split()) <= 3
         force = u['id'] in forced
-        # the editor's own domain (as agreed): spelling, holy names, abbreviations – unless marked in the report
-        if short and oc and nc and not force:
-            if NAMES.search(oc) or NAMES.search(nc):
-                skip(u, 'שמות קודש', 'העורך כותב שמות קודש בנוסח אחיד'); continue
-            if QUOTE.search(nc) and not QUOTE.search(oc):
-                skip(u, 'ראשי תיבות / מספרים', 'המגיה כתב ראשי תיבות כמו בכת"י – פתיחתם היא עבודת העורך'); continue
-            if len(oc.split()) == len(nc.split()) and all(spelling_only(a_, b_) or letters(a_) == letters(b_)
-                                                         for a_, b_ in zip(oc.split(), nc.split())):
-                skip(u, 'כתיב מלא / חסר', 'הבדל כתיב (ו/י) – הכלי משאיר את כתיב העורך'); continue
-        kind = 'הוספה ארוכה' if len(nc.split()) > 3 and not oc else ('מחיקה ארוכה' if len(oc.split()) > 3 and not nc
-               else ('החלפת מילה' if oc and nc else ('הוספת מילה' if nc else 'מחיקת מילה')))
-        lead = len(u['old']) - len(u['old'].lstrip())
-        os_ = u['os'] + lead; oe_ = os_ + len(oc)
+        nwords, owords = len(nc.split()), len(oc.split())
+        kind = ('הוספה ארוכה' if nwords > 3 else 'הוספת מילה') if not oc else (
+               ('מחיקה ארוכה' if owords > 3 else 'מחיקת מילה') if not nc else ('החלפת קטע' if max(nwords, owords) > 3 else 'החלפת מילה'))
+        if not force and (NAMES.search(oc) or NAMES.search(nc)):
+            skip(u, 'שמות קודש', 'שמות קודש נשארים כפי שהעורך כתב'); continue
+        os_, oe_ = u['os'], u['oe']
         if not oc:
             new_para = e_at(u) is not None
-            ws = al.words(max(0, u['os'] - 300), u['os'])
-            nx = al.words(u['os'], u['os'] + 300)
+            ws = al.words(max(0, os_ - 300), os_)
+            nx = al.words(os_, os_ + 300)
             prev_m = next((w for w in reversed(ws[-30:]) if w in al.p2b), None)
             next_m = next((w for w in nx[:30] if w in al.p2b), None)
             if new_para and next_m is not None:
@@ -757,8 +775,13 @@ def merge_tracked(files, infos, mroot, m, atoms, anch, pcom, ctext, out_path, au
                 vgap = V[tb[al.p2b[prev_m]][0] + len(tb[al.p2b[prev_m]][1]):tb[al.p2b[next_m]][0]]
                 ok = al.p2b[next_m] > al.p2b[prev_m] and not letters(strip_codes(vgap)) and next_m == (nx[0] if nx else None)
             approx = False
-            if not ok and (len(nc.split()) >= 8 or force) and prev_m is not None and prev_m in ws[-6:]:
+            if not ok and (nwords >= 8 or force) and prev_m is not None and prev_m in ws[-6:]:
                 ok = approx = True            # a long addition: after the nearest matching word, to be checked
+            if not ok and next_m is not None and next_m == (nx[0] if nx else None) and (ws == [] or prev_m is None):
+                v = tb[al.p2b[next_m]][0]      # at the very start: before the first word
+                if m.ok_v(v) and v not in used:
+                    E.add_before(v, ('text', nc + ' ')); used.add(v)
+                    done(u, kind, 'שולב', '', nc, ctx_v(v)); continue
             if not ok:
                 skip(u, kind, 'לא נמצא המקום בקובץ הערוך'); continue
             j = al.p2b[prev_m]; v = tb[j][0] + len(tb[j][1]) - 1
@@ -774,16 +797,30 @@ def merge_tracked(files, infos, mroot, m, atoms, anch, pcom, ctext, out_path, au
             if ws:
                 v0 = tb[al.p2b[ws[-1]]][0] + len(tb[al.p2b[ws[-1]]][1])
                 c = in_con(v0, v0 + max(1, len(oc)) + 12)
-            if c:
-                if letters(c[4]) == letters(nc):
-                    (s, e), _, (ys, ye), x, y = c
-                    dels = [v for v in range(s, e) if not (ys <= v < ye)]
-                    if all(m.ok_v(v) for v in dels) and not (set(dels) & used):
-                        E.dele.update(dels); used.update(dels)
-                        done(u, 'תיקון בסוגריים', 'שולב', V[s:e], y, ctx_v(s)); continue
+            if c and letters(c[4]) == letters(nc):
+                (s, e), _, (ys, ye), x, y = c
+                dels = [v for v in range(s, e) if not (ys <= v < ye)]
+                if all(m.ok_v(v) for v in dels) and not (set(dels) & used):
+                    E.dele.update(dels); used.update(dels)
+                    done(u, 'תיקון בסוגריים', 'שולב', V[s:e], y, ctx_v(s)); continue
             cur = now_text(os_, oe_)
             if cur is not None and letters(nc) and letters(strip_codes(cur)) == letters(nc):
-                done(u, kind, 'כבר בקובץ', cur.strip(), nc, ctx_o(u['os']), 'העורך כבר כתב כמו ההגהה'); continue
+                done(u, kind, 'כבר בקובץ', cur.strip(), nc, ctx_o(os_), 'העורך כבר כתב כמו ההגהה'); continue
+            rng = now_range(os_, oe_) if not force else None
+            if rng is not None and nc and not (set(range(*rng)) & used):
+                # the files differ here without tracking (not the editor's work): where the editor's text is plain
+                # and about the same length, the proofreader's word replaces it; the punctuation around it stays
+                vl, vr = rng
+                while vl < vr and not (V[vl].isalpha() or V[vl] in '\'"'): vl += 1
+                while vr > vl and not V[vr - 1].isalpha() and V[vr - 1] not in '\'"': vr -= 1
+                while vr > vl and V[vr - 1] in '\'"' and vr - 1 > vl and not V[vr - 2].isalpha(): vr -= 1
+                seg = V[vl:vr]
+                if (vl < vr and all(m.plain_v(v) for v in range(vl, vr)) and not re.search(r'[<>{}@\[\]()]', seg)
+                        and PM not in seg and len(seg.split()) == len(oc.split())
+                        and not NAMES.search(seg) and not re.search(r'[,.:;]', seg)):
+                    E.dele.update(range(vl, vr)); used.update(range(vl, vr))
+                    E.add_before(vl, ('text', nc))
+                    done(u, kind, 'שולב', seg, nc, ctx_v(vl), 'בקובץ הערוך היה נוסח אחר בלי מעקב – הוחלף בנוסח ההגהה'); continue
             if force:
                 rng = now_range(os_, oe_)
                 if rng is not None and not (set(range(*rng)) & used):
@@ -798,6 +835,9 @@ def merge_tracked(files, infos, mroot, m, atoms, anch, pcom, ctext, out_path, au
                             if dels: E.add_before(anchor, ('text', nc))
                             else: E.add_after(anchor, ('text', ' ' + nc))
                         done(u, kind, 'שולב', V[vl:vr], nc or '(נמחק)', ctx_v(vl), 'הנוסח של העורך הוחלף בנוסח ההגהה'); continue
+            rng2 = now_range(os_, oe_)
+            if rng2 is not None and why == 'בקובץ הערוך נוסח שונה במקום הזה' and not all(m.plain_v(v) for v in range(*rng2)):
+                why = 'העורך שינה את המקום הזה במעקב'
             skip(u, kind, why, (cur or '').strip()[:120]); continue
         if set(vs) & used:
             skip(u, kind, 'חופף לתיקון אחר'); continue
@@ -810,6 +850,14 @@ def merge_tracked(files, infos, mroot, m, atoms, anch, pcom, ctext, out_path, au
                     E.dele.update(dels); used.update(dels)
                     done(u, 'תיקון בסוגריים', 'שולב', V[s:e], y, ctx_v(s)); continue
             skip(u, kind, 'העורך סימן במקום הזה תיקון אחר', V[s:e]); continue
+        # where the editor changed nothing, the proofread wording goes in as it is (spelling and abbreviations too);
+        # where he did change something, his spelling and his expansions of abbreviations stay
+        touched = not all(m.plain_v(v) for v in vs)
+        if touched and not force and oc and nc:
+            if QUOTE.search(nc) and not QUOTE.search(oc):
+                skip(u, 'ראשי תיבות / מספרים', 'העורך שינה את המקום הזה במעקב – ראשי התיבות נשארים פתוחים כמו אצלו', V[vs[0]:vs[-1] + 1]); continue
+            if len(oc.split()) == len(nc.split()) and all(spelling_only(a_, b_) or letters(a_) == letters(b_) for a_, b_ in zip(oc.split(), nc.split())):
+                skip(u, 'כתיב מלא / חסר', 'העורך שינה את המקום הזה במעקב – הכתיב נשאר כמו אצלו', V[vs[0]:vs[-1] + 1]); continue
         E.dele.update(vs); used.update(vs)
         if nc: E.add_before(vs[0], ('text', nc))
         done(u, kind, 'שולב', V[vs[0]:vs[-1] + 1], nc or '(נמחק)', ctx_v(vs[0]))
