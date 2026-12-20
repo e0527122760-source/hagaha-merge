@@ -548,14 +548,15 @@ def write_output(files, infos, mroot, croot, m, E, author, date, out_path, log, 
     for r in log:
         if len(r) == 4: r = (r[0], 'שולב', r[1], r[2], r[3], '')
         if len(r) == 6: r = tuple(r) + ('',)
+        if len(r) == 7: r = tuple(r) + ('',)
         rows.append(r)
     # what was not merged first, so it is the first thing seen in the report
     rows.sort(key=lambda r: (r[1] != 'לא שולב', r[0] == 'הערת מגיה'))
     report = os.path.splitext(out_path)[0] + ' - דוח.csv'
     with open(report, 'w', encoding='utf-8-sig', newline='') as f:
         w_ = csv.writer(f)
-        w_.writerow(['להוסיף', 'מזהה', 'סוג', 'סטטוס', 'בקובץ הערוך', 'בהגהה / תוצאה', 'הקשר (המילים שלפני)', 'סיבה'])
-        for row in rows: w_.writerow(['', row[6]] + list(row[:6]))
+        w_.writerow(['להוסיף', 'מזהה', 'סוג', 'סטטוס', 'בקובץ הערוך', 'בהגהה / תוצאה', 'הקשר (המילים שלפני)', 'סיבה', 'הקשר (המילים שאחרי)'])
+        for row in rows: w_.writerow(['', row[6]] + list(row[:6]) + [row[7]])
 
     merged = defaultdict(int); notm = defaultdict(int)
     for r in rows:
@@ -683,11 +684,12 @@ def merge_tracked(files, infos, mroot, m, atoms, anch, pcom, ctext, out_path, au
     def e_at(u): return u['para'] if u['at_par_start'] else None
     def ctx_o(pos, n=35): return O[max(0, pos - n):pos].replace(PM, ' / ')
     def ctx_v(v, n=35): return V[max(0, v - n):v].replace(PM, ' / ')
+    def after_o(u, n=35): return O[u.get('oe', u['os']):u.get('oe', u['os']) + n].replace(PM, ' / ')
     def skip(u, kind, reason, model_txt=''):
-        log.append((kind, 'לא שולב', model_txt or u['old'].strip(), u['new'].strip() or '(נמחק)', ctx_o(u['os']), reason, u['id']))
+        log.append((kind, 'לא שולב', model_txt or u['old'].strip(), u['new'].strip() or '(נמחק)', ctx_o(u['os']), reason, u['id'], after_o(u)))
     def done(u, kind, status, model_txt, proof_txt, ctx, reason=''):
         if u['id'] in forced and status == 'שולב': reason = (reason + ' ' if reason else '') + '(לפי סימון בדוח)'
-        log.append((kind, status, model_txt, proof_txt, ctx, reason, u['id']))
+        log.append((kind, status, model_txt, proof_txt, ctx, reason, u['id'], after_o(u)))
 
     con = [(mt.span(), mt.span(1), mt.span(2), mt.group(1), mt.group(2)) for mt in CON.finditer(V)]
 
@@ -796,8 +798,13 @@ def merge_tracked(files, infos, mroot, m, atoms, anch, pcom, ctext, out_path, au
             else:
                 add_sub(ow[i1][0], ow[i2 - 1][1], O[ow[i1][0]:ow[i2 - 1][1]], ' '.join(nw[j1:j2]))
 
+    PROT = set()
+    for mm in re.finditer(r'<[^<>]*>(?:\([^()]*\))?|\{[^{}]*\}', V):
+        PROT.update(range(mm.start(), mm.end()))
     for u in subs:
         oc, nc = u['old'].strip(), u['new'].strip()
+        if oc and not letters(strip_codes(oc)):
+            oc = ''; u = dict(u, oe=u['os'])      # only the editor's codes stood here: an addition
         force = u['id'] in forced
         nwords, owords = len(nc.split()), len(oc.split())
         kind = ('הוספה ארוכה' if nwords > 3 else 'הוספת מילה') if not oc else (
@@ -824,6 +831,14 @@ def merge_tracked(files, infos, mroot, m, atoms, anch, pcom, ctext, out_path, au
             if ok:
                 vgap = V[tb[al.p2b[prev_m]][0] + len(tb[al.p2b[prev_m]][1]):tb[al.p2b[next_m]][0]]
                 ok = al.p2b[next_m] > al.p2b[prev_m] and not letters(strip_codes(vgap)) and next_m == (nx[0] if nx else None)
+            if force and prev_m is not None and next_m is not None and al.p2b[next_m] > al.p2b[prev_m]:
+                g1 = tb[al.p2b[prev_m]][0] + len(tb[al.p2b[prev_m]][1]); g2 = tb[al.p2b[next_m]][0]
+                gt = [(g1 + mm.start(), g1 + mm.end()) for mm in re.finditer(r"[\u05d0-\u05ea][\u05d0-\u05ea'\"\u05f3\u05f4]*", V[g1:g2])]
+                gt = [(x, y) for x, y in gt if not (set(range(x, y)) & PROT) and all(m.ok_v(v) and not m.plain_v(v) for v in range(x, y))]
+                if gt and not any(v in used for x, y in gt for v in range(x, y)):
+                    E.dele.update(v for x, y in gt for v in range(x, y)); used.update(v for x, y in gt for v in range(x, y))
+                    E.add_before(gt[0][0], ('text', nc))
+                    done(u, kind, 'שולב', ' '.join(V[x:y] for x, y in gt), nc, ctx_v(gt[0][0]), 'המילה שהעורך הוסיף כאן הוחלפה בנוסח ההגהה'); continue
             approx = False
             if not ok and (nwords >= 8 or force) and prev_m is not None and prev_m in ws[-6:]:
                 ok = approx = True            # a long addition: after the nearest matching word, to be checked
@@ -861,6 +876,85 @@ def merge_tracked(files, infos, mroot, m, atoms, anch, pcom, ctext, out_path, au
             cur = now_text(os_, oe_)
             if cur is not None and letters(nc) and letters(strip_codes(cur)) == letters(nc):
                 done(u, kind, 'כבר בקובץ', cur.strip(), nc, ctx_o(os_), 'העורך כבר כתב כמו ההגהה'); continue
+            rng = now_range(os_, oe_) if not force else None
+            if rng is not None and nc and not (set(range(*rng)) & used):
+                # the files differ here without tracking (not the editor's work): where the editor's text is plain
+                # and about the same length, the proofreader's word replaces it; the punctuation around it stays
+                vl, vr = rng
+                while vl < vr and not (V[vl].isalpha() or V[vl] in '\'"'): vl += 1
+                while vr > vl and not V[vr - 1].isalpha() and V[vr - 1] not in '\'"': vr -= 1
+                while vr > vl and V[vr - 1] in '\'"' and vr - 1 > vl and not V[vr - 2].isalpha(): vr -= 1
+                seg = V[vl:vr]
+                if (vl < vr and all(m.plain_v(v) for v in range(vl, vr)) and not re.search(r'[<>{}@\[\]()]', seg)
+                        and PM not in seg and len(seg.split()) == len(oc.split())
+                        and not NAMES.search(seg) and not re.search(r'[,.:;]', seg)):
+                    E.dele.update(range(vl, vr)); used.update(range(vl, vr))
+                    E.add_before(vl, ('text', nc))
+                    done(u, kind, 'שולב', seg, nc, ctx_v(vl), 'בקובץ הערוך היה נוסח אחר בלי מעקב – הוחלף בנוסח ההגהה'); continue
+            if force:
+                rng = now_range(os_, oe_)
+                if rng is not None and not (set(range(*rng)) & used):
+                    vl, vr = rng
+                    # marked in the report: only the editor's words change; his codes (<טק>, {אג..}, <ממ>(..)),
+                    # paragraph marks and punctuation stay where they are
+                    prot = set()
+                    for mm in re.finditer(r'<[^<>]*>(?:\([^()]*\))?|\{[^{}]*\}', V[max(0, vl - 40):vr + 40]):
+                        prot.update(range(max(0, vl - 40) + mm.start(), max(0, vl - 40) + mm.end()))
+                    etoks = [(vl + mm.start(), vl + mm.end()) for mm in re.finditer(r"[\u05d0-\u05ea][\u05d0-\u05ea'\"\u05f3\u05f4]*", V[vl:vr])]
+                    etoks = [(x, y) for x, y in etoks if not (set(range(x, y)) & prot) and PM not in V[x:y]]
+                    nold = len(oc.split()) if oc else 0
+                    if nold == 1 or (nold and not etoks):
+                        # the word that stands for the proofreader's old word: the closest one in letters,
+                        # preferring a word the editor changed in tracking
+                        w0 = max(0, vl - 30)
+                        near_ = [(w0 + mm.start(), w0 + mm.end()) for mm in re.finditer(r"[\u05d0-\u05ea][\u05d0-\u05ea'\"\u05f3\u05f4]*", V[w0:vr + 30])]
+                        near_ = [(x, y) for x, y in near_ if not (set(range(x, y)) & PROT) and not (set(range(x, y)) & used)
+                                 and PM not in V[x:y] and all(m.ok_v(v) for v in range(x, y))]
+                        def deleted_by_editor(t):
+                            # what the editor deleted right next to this word (his tracked replacement of it)
+                            src = m.Vsrc[t[0]]
+                            if src is None: return ''
+                            ri = src[0]; got = []
+                            for k in list(range(ri - 1, max(-1, ri - 4), -1)) + list(range(ri + 1, min(len(m.runs), ri + 4))):
+                                if m.runs[k]['mode'] == 'D': got.append(''.join(m.runs[k]['chars']))
+                            return ''.join(got)
+                        def del_score(t):
+                            # the editor's deletion next to this word that best matches the old word (closer is better)
+                            src = m.Vsrc[t[0]]
+                            if src is None or all(m.plain_v(v) for v in range(*t)): return 0
+                            own = {m.Vsrc[v][0] for v in range(*t) if m.Vsrc[v] is not None}
+                            best = 0
+                            for step in (-1, 1):
+                                ri = min(own) if step < 0 else max(own)
+                                k = ri + step; acc = ''
+                                while 0 <= k < len(m.runs) and abs(k - ri) <= 4:
+                                    if m.runs[k]['mode'] == 'D':
+                                        acc = (''.join(m.runs[k]['chars']) + acc) if step < 0 else (acc + ''.join(m.runs[k]['chars']))
+                                        best = max(best, SequenceMatcher(None, letters(acc), letters(oc)).ratio() - 0.05 * abs(k - ri))
+                                    elif k not in own and letters(strip_codes(''.join(m.runs[k]['chars']))): break
+                                    k += step
+                            return best
+                        def sc_(t):
+                            r_ = SequenceMatcher(None, letters(V[t[0]:t[1]]), letters(oc)).ratio()
+                            rd = del_score(t)
+                            dist = max(0, vl - t[1], t[0] - vr)
+                            if rd >= 0.6: return 0.6 + rd + 0.5 * r_ - 0.004 * dist
+                            return r_ + (0.3 if vl <= t[0] < max(vr, vl + 1) else 0) - 0.004 * dist
+                        best_ = max(near_, key=sc_, default=None)
+                        etoks = [best_] if best_ and sc_(best_) >= 0.6 else ([] if not etoks else etoks)
+                    etoks = etoks[:max(nold, 1)] if nold else []
+                    dels = [v for x, y in etoks for v in range(x, y) if m.ok_v(v)]
+                    if etoks: anchor = etoks[0][0]
+                    else:
+                        anchor = vl - 1
+                        while anchor >= 0 and (anchor in prot or V[anchor].isspace()): anchor -= 1
+                    if (dels or nc) and m.ok_v(anchor):
+                        E.dele.update(dels); used.update(v for x, y in etoks for v in range(x, y))
+                        if nc:
+                            if etoks: E.add_before(anchor, ('text', nc))
+                            else: E.add_after(anchor, ('text', ' ' + nc)); used.add(anchor)
+                        was = ' '.join(V[x:y] for x, y in etoks)
+                        done(u, kind, 'שולב', was, nc or '(נמחק)', ctx_v(vl), 'הנוסח של העורך הוחלף בנוסח ההגהה'); continue
             rng = now_range(os_, oe_) if not force else None
             if rng is not None and nc and not (set(range(*rng)) & used):
                 # the files differ here without tracking (not the editor's work): where the editor's text is plain
@@ -932,6 +1026,9 @@ def merge_tracked(files, infos, mroot, m, atoms, anch, pcom, ctext, out_path, au
         touched = not all(m.plain_v(v) for v in vs)
         if touched and not force and nc and fits(V[vs[0]:vs[-1] + 1], nc):
             skip(u, 'נוסח העורך מתאים', 'נוסח העורך (פתיחת ר"ת / כתיב) מתאים למילה של המגיה – נשאר כמו אצל העורך', V[vs[0]:vs[-1] + 1]); continue
+        vs = [v for v in vs if v not in PROT] or vs
+        if any(v in PROT for v in vs):
+            skip(u, kind, 'קוד של העורך במקום הזה'); continue
         E.dele.update(vs); used.update(vs)
         if nc: E.add_before(vs[0], ('text', nc))
         done(u, kind, 'שולב', V[vs[0]:vs[-1] + 1], nc or '(נמחק)', ctx_v(vs[0]))
