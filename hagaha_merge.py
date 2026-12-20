@@ -793,7 +793,8 @@ def merge_tracked(files, infos, mroot, m, atoms, anch, pcom, ctext, out_path, au
         nwords, owords = len(nc.split()), len(oc.split())
         kind = ('הוספה ארוכה' if nwords > 3 else 'הוספת מילה') if not oc else (
                ('מחיקה ארוכה' if owords > 3 else 'מחיקת מילה') if not nc else ('החלפת קטע' if max(nwords, owords) > 3 else 'החלפת מילה'))
-        if not force and (NAMES.search(oc) or NAMES.search(nc)):
+        # holy names: only a short replacement of a name keeps the editor's form; additions go in whole
+        if not force and oc and nc and owords <= 3 and nwords <= 3 and (NAMES.search(oc) or NAMES.search(nc)):
             skip(u, 'שמות קודש', 'שמות קודש נשארים כפי שהעורך כתב'); continue
         os_, oe_ = u['os'], u['oe']
         if not oc:
@@ -826,6 +827,11 @@ def merge_tracked(files, infos, mroot, m, atoms, anch, pcom, ctext, out_path, au
                 skip(u, kind, 'לא נמצא המקום בקובץ הערוך'); continue
             j = al.p2b[prev_m]; v = tb[j][0] + len(tb[j][1]) - 1
             if not m.ok_v(v) or v in used:
+                # the word before was changed: put the addition before the next word instead
+                w2 = tb[al.p2b[next_m]][0] if next_m is not None and al.p2b[next_m] > j else None
+                if w2 is not None and w2 - v <= 40 and m.ok_v(w2) and w2 not in used:
+                    E.add_before(w2, ('text', nc + ' ')); used.add(w2)
+                    done(u, kind, 'שולב', '', nc, ctx_v(w2), 'מיקום משוער – לבדוק שההוספה במקום הנכון' if approx else ''); continue
                 skip(u, kind, 'העורך שינה את המקום הזה'); continue
             E.add_after(v, ('text', ' ' + nc)); used.add(v)
             done(u, kind, 'שולב', '', nc, ctx_v(v + 1), 'מיקום משוער – לבדוק שההוספה במקום הנכון' if approx else ''); continue
