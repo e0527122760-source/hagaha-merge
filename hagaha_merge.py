@@ -805,6 +805,17 @@ def merge_tracked(files, infos, mroot, m, atoms, anch, pcom, ctext, out_path, au
     PROT = set()
     for mm in re.finditer(r'<[^<>]*>(?:\([^()]*\))?|\{[^{}]*\}', V):
         PROT.update(range(mm.start(), mm.end()))
+    def fits_around(x0, x1, nc):
+        """does some stretch of up to 4 words around [x0, x1) read as the proofreader's wording nc"""
+        b0 = max(0, x0 - 60)
+        ws_ = [(b0 + mm.start(), b0 + mm.end()) for mm in re.finditer(r"[\u05d0-\u05ea][\u05d0-\u05ea'\"\u05f3\u05f4]*", V[b0:x1 + 60])]
+        ks = [i for i, w in enumerate(ws_) if w[1] > x0 and w[0] < x1]
+        if not ks: return False
+        for i0 in range(max(0, ks[0] - 3), ks[0] + 1):
+            for i1 in range(ks[-1] + 1, min(len(ws_), ks[-1] + 4) + 1):
+                if fits(' '.join(V[x:y] for x, y in ws_[i0:i1]), nc): return True
+        return False
+
     def editor_swap(vl, vr, oc):
         """the editor's tracked word near [vl, vr) that replaced the proofreader's old word oc
         (found by what the editor deleted next to it), or None"""
@@ -927,6 +938,7 @@ def merge_tracked(files, infos, mroot, m, atoms, anch, pcom, ctext, out_path, au
                 while vr > vl and V[vr - 1] in '\'"' and vr - 1 > vl and not V[vr - 2].isalpha(): vr -= 1
                 seg = V[vl:vr]
                 if (vl < vr and all(m.plain_v(v) for v in range(vl, vr)) and not re.search(r'[<>{}@\[\]()]', seg)
+                        and not any(v in PROT for v in range(vl, vr))
                         and PM not in seg and len(seg.split()) == len(oc.split())
                         and not NAMES.search(seg) and not re.search(r'[,.:;]', seg)):
                     E.dele.update(range(vl, vr)); used.update(range(vl, vr))
@@ -937,6 +949,25 @@ def merge_tracked(files, infos, mroot, m, atoms, anch, pcom, ctext, out_path, au
                 # (וג'): unless the editor's word fits the proofreader's, the proofreader's goes in – codes stay
                 rng = now_range(os_, oe_)
                 t = editor_swap(*rng, oc) if rng is not None else None
+                if t is not None:
+                    # the editor's expansion may run over several words (וז"ש -> וזה שאמר): if any stretch of his
+                    # words around it reads as the proofreader's word, his wording stays
+                    b0 = max(0, t[0] - 60)
+                    ws_ = [(b0 + mm.start(), b0 + mm.end()) for mm in re.finditer(r"[\u05d0-\u05ea][\u05d0-\u05ea'\"\u05f3\u05f4]*", V[b0:t[1] + 60])]
+                    k_ = next((i for i, w in enumerate(ws_) if w[0] == t[0]), None)
+                    if k_ is not None:
+                        for i0 in range(max(0, k_ - 3), k_ + 1):
+                            for i1 in range(k_ + 1, min(len(ws_), k_ + 4) + 1):
+                                if fits(' '.join(V[x:y] for x, y in ws_[i0:i1]), nc): t = None; break
+                            if t is None: break
+                if t is not None:
+                    # the editor's tracked insertion holds more than this one word (ר"ש -> רבי שמעון): changing one
+                    # of its words would break it – leave it for the report
+                    own = {m.Vsrc[v][0] for v in range(*t) if m.Vsrc[v] is not None}
+                    b0 = max(0, t[0] - 60)
+                    near = [(b0 + mm.start(), b0 + mm.end()) for mm in re.finditer(r"[\u05d0-\u05ea][\u05d0-\u05ea'\"\u05f3\u05f4]*", V[b0:t[1] + 60])]
+                    if any(w != t and not (set(range(*w)) & PROT) and any(m.Vsrc[v] is not None and m.Vsrc[v][0] in own for v in range(*w)) and not all(m.plain_v(v) for v in range(*w)) for w in near):
+                        t = None
                 if t is not None and not fits(V[t[0]:t[1]], nc) and not letters(V[t[0]:t[1]]).startswith(letters(nc)):
                     E.dele.update(range(*t)); used.update(range(*t))
                     E.add_before(t[0], ('text', nc))
@@ -1016,6 +1047,7 @@ def merge_tracked(files, infos, mroot, m, atoms, anch, pcom, ctext, out_path, au
                 while vr > vl and V[vr - 1] in '\'"' and vr - 1 > vl and not V[vr - 2].isalpha(): vr -= 1
                 seg = V[vl:vr]
                 if (vl < vr and all(m.plain_v(v) for v in range(vl, vr)) and not re.search(r'[<>{}@\[\]()]', seg)
+                        and not any(v in PROT for v in range(vl, vr))
                         and PM not in seg and len(seg.split()) == len(oc.split())
                         and not NAMES.search(seg) and not re.search(r'[,.:;]', seg)):
                     E.dele.update(range(vl, vr)); used.update(range(vl, vr))
@@ -1043,7 +1075,7 @@ def merge_tracked(files, infos, mroot, m, atoms, anch, pcom, ctext, out_path, au
                 while vr > vl and V[vr - 1] in '\'"' and vr - 1 > vl and not V[vr - 2].isalpha(): vr -= 1
                 seg = V[vl:vr]
                 if vl < vr and not all(m.plain_v(v) for v in range(vl, vr)):
-                    if fits(seg, nc):
+                    if fits(seg, nc) or fits_around(vl, vr, nc):
                         skip(u, 'נוסח העורך מתאים', 'נוסח העורך (פתיחת ר"ת / כתיב) מתאים למילה של המגיה – נשאר כמו אצל העורך', seg); continue
                     nseg, nn = len([w for w in seg.split() if letters(w)]), len(nc.split())
                     lo_ = letters(strip_codes(seg)); lold = letters(oc)
@@ -1075,7 +1107,7 @@ def merge_tracked(files, infos, mroot, m, atoms, anch, pcom, ctext, out_path, au
         # where the editor changed nothing, the proofread wording goes in as it is (spelling and abbreviations too);
         # where he did change something, his spelling and his expansions of abbreviations stay
         touched = not all(m.plain_v(v) for v in vs)
-        if touched and not force and nc and fits(V[vs[0]:vs[-1] + 1], nc):
+        if touched and not force and nc and (fits(V[vs[0]:vs[-1] + 1], nc) or fits_around(vs[0], vs[-1] + 1, nc)):
             skip(u, 'נוסח העורך מתאים', 'נוסח העורך (פתיחת ר"ת / כתיב) מתאים למילה של המגיה – נשאר כמו אצל העורך', V[vs[0]:vs[-1] + 1]); continue
         vs = [v for v in vs if v not in PROT] or vs
         if any(v in PROT for v in vs):
